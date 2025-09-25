@@ -1,0 +1,11 @@
+[package]
+name = "hello-wasm"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+futures = {default-features = false, features = ["alloc"], version = "0.3.31"}
+talc = {default-features=false, features = ["lock_api", "counters"], version = "4.4.3"}
