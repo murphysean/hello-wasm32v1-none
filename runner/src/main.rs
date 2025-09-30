@@ -4,6 +4,7 @@ use wasmtime::*;
 struct MyState {
     ticks_remaining: u32,
     ptr: u32,
+    cb: u32,
 }
 
 fn main() -> Result<()> {
@@ -14,6 +15,7 @@ fn main() -> Result<()> {
     let my_state = MyState {
         ticks_remaining: 0,
         ptr: 0,
+        cb: 0,
     };
     // All wasm objects operate within the context of a "store". Each
     // `Store` has a type parameter to store host-specific data
@@ -49,22 +51,22 @@ fn main() -> Result<()> {
 
     linker.func_wrap(
         "env",
-        "register_gen_callback",
-        |mut caller: Caller<'_, MyState>, handle: u32, cb: u32| {
-            //TODO
+        "register_callback",
+        |mut caller: Caller<'_, MyState>, _handle: u32, cb: u32| {
+            caller.data_mut().cb = cb;
             println!("GEN CALLBACK REGISTERED");
         },
     )?;
 
     let instance = linker.instantiate(&mut store, &module)?;
-    // let instance = Instance::new(&mut store, &module, &imports)?;
 
     let create = instance.get_typed_func::<(), u32>(&mut store, "create")?;
     let tick = instance.get_typed_func::<u32, ()>(&mut store, "tick")?;
     let destroy = instance.get_typed_func::<u32, ()>(&mut store, "destroy")?;
 
     //Callbacks
-    let execute_callback = instance.get_typed_func::<u32, ()>(&mut store, "execute_gen_callback")?;
+    let execute_callback = instance.get_typed_func::<u32, ()>(&mut store, "execute_callback")?;
+    let drop_callback = instance.get_typed_func::<u32, ()>(&mut store, "drop_callback")?;
     let wake = instance.get_typed_func::<u32, ()>(&mut store, "wake")?;
 
     //Greet call
@@ -73,19 +75,6 @@ fn main() -> Result<()> {
     //Alloc calls
     let alloc = instance.get_typed_func::<u32, u32>(&mut store, "alloc")?;
     let free = instance.get_typed_func::<(u32, u32), ()>(&mut store, "free")?;
-
-    // And finally we can call the wasm!
-    {
-        let offset = alloc.call(&mut store, 4)?;
-        let name = "Sean".as_bytes();
-        let size: u32 = name.len() as u32;
-        let memory = instance.get_memory(&mut store, "memory").unwrap();
-        let data = memory.data_mut(&mut store);
-        let slice = &mut data[offset as usize..(offset + size) as usize];
-        slice.copy_from_slice(name);
-        greet.call(&mut store, (offset, size))?;
-        free.call(&mut store, (offset, size))?;
-    }
 
     /*
     {
@@ -113,7 +102,7 @@ fn main() -> Result<()> {
 
     {
         let app = create.call(&mut store, ())?;
-        for i in 0..10 {
+        for _i in 0..10 {
             tick.call(&mut store, app)?;
             if store.data().ticks_remaining > 0 {
                 store.data_mut().ticks_remaining -= 1;
@@ -123,8 +112,28 @@ fn main() -> Result<()> {
                 wake.call(&mut store, ptr)?;
                 store.data_mut().ptr = 0;
             }
+            if store.data().cb != 0 {
+                let cb = store.data().cb;
+                store.data_mut().cb = 0;
+                execute_callback.call(&mut store, cb)?;
+                drop_callback.call(&mut store, cb)?;
+            }
         }
         destroy.call(&mut store, app)?;
+    }
+
+    // And finally we can call greet in the wasm!
+    // Greet requires init, which is done on app create
+    {
+        let offset = alloc.call(&mut store, 4)?;
+        let name = "Sean".as_bytes();
+        let size: u32 = name.len() as u32;
+        let memory = instance.get_memory(&mut store, "memory").unwrap();
+        let data = memory.data_mut(&mut store);
+        let slice = &mut data[offset as usize..(offset + size) as usize];
+        slice.copy_from_slice(name);
+        greet.call(&mut store, (offset, size))?;
+        free.call(&mut store, (offset, size))?;
     }
 
     Ok(())

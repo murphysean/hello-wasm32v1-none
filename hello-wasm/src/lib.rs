@@ -1,11 +1,15 @@
 #![cfg_attr(all(target_family = "wasm", target_os = "none"), no_std)]
 
 mod app;
+mod fut;
+mod sub;
 mod waker;
 
 #[allow(unused_imports)]
 #[macro_use]
 extern crate alloc;
+
+use ::log::Log;
 
 #[cfg(all(target_family = "wasm", target_os = "none"))]
 use talc::{locking::AssumeUnlockable, *};
@@ -25,12 +29,31 @@ use core::panic::PanicInfo;
 
 #[cfg(all(target_family = "wasm", target_os = "none"))]
 #[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
-    loop {}
+fn panic(info: &PanicInfo) -> ! {
+    crate::host::log(format!("PANIC: {}", info).as_str());
+    core::arch::wasm32::unreachable();
 }
 
-pub mod log {
+struct MyLogger {}
+impl Log for MyLogger {
+    fn enabled(&self, metadata: &::log::Metadata) -> bool {
+        metadata.level() <= log::max_level()
+    }
+    fn log(&self, record: &::log::Record) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+
+        host::log_record(record);
+    }
+
+    fn flush(&self) {}
+}
+static LOGGER: MyLogger = MyLogger {};
+
+pub mod host {
     use core::ffi::c_void;
+    use log::Record;
 
     pub(crate) mod ffi {
         use core::ffi::c_void;
@@ -42,28 +65,41 @@ pub mod log {
     pub fn log(str: &str) {
         unsafe { ffi::log(str.as_ptr() as *const c_void, str.len()) }
     }
+    pub fn log_record(record: &Record) {
+        unsafe {
+            let s = format!("{}", record.args());
+            let str: &str = s.as_str();
+            ffi::log(str.as_ptr() as *const c_void, str.len())
+        }
+    }
 }
 
 pub mod callbacks {
+    use alloc::boxed::Box;
     use alloc::rc::Rc;
     use core::ffi::c_void;
     use core::{cell::RefCell, task::Waker};
 
     pub mod ffi {
-        use alloc::rc::Rc;
         use alloc::boxed::Box;
+        use alloc::rc::Rc;
         use core::{cell::RefCell, ffi::c_void, task::Waker};
 
         unsafe extern "C" {
-            pub fn register_gen_callback(handle: u32, cb: *const c_void);
+            pub fn register_callback(handle: u32, cb: *const c_void);
             pub fn register_sleep_waker(duration: u32, waker: *const c_void);
         }
         #[unsafe(no_mangle)]
-        pub extern "C" fn execute_gen_callback(ptr: *const c_void) {
+        pub extern "C" fn execute_callback(ptr: *const c_void) {
             unsafe {
-                let cb = ptr as *const Box<dyn Fn() + 'static>;
+                let cb = ptr as *const Box<dyn Fn()>;
                 (*cb)();
             }
+        }
+        #[unsafe(no_mangle)]
+        pub extern "C" fn drop_callback(cb: *const c_void) {
+            let ptr = cb as *const Box<dyn Fn()>;
+            let _ = unsafe { Rc::from_raw(ptr) };
         }
         #[unsafe(no_mangle)]
         pub extern "C" fn wake(waker: *const c_void) {
@@ -80,6 +116,12 @@ pub mod callbacks {
         let raw: *const RefCell<Option<Waker>> = Rc::into_raw(waker);
         unsafe {
             ffi::register_sleep_waker(duration, raw as *const c_void);
+        }
+    }
+    pub fn register_callback(handle: u32, cb: Rc<Box<dyn Fn()>>) {
+        let raw: *const Box<dyn Fn()> = Rc::into_raw(cb);
+        unsafe {
+            ffi::register_callback(handle, raw as *const c_void);
         }
     }
 }
@@ -111,13 +153,15 @@ pub mod allocate {
 
 pub mod hello {
     pub mod ffi {
-        use crate::{app::App, log::log, waker::SleepFuture};
+        use crate::{LOGGER, app::App, sub::MySubscriber};
         use core::{ffi::c_void, ptr::slice_from_raw_parts};
         use futures::task::LocalSpawnExt;
 
         use alloc::{boxed::Box, string::String, vec::Vec};
+        use log::{Level, debug, info};
 
         #[unsafe(no_mangle)]
+        #[tracing::instrument]
         pub extern "C" fn greet(ptr: *const c_void, len: usize) {
             let slice = unsafe { &*slice_from_raw_parts(ptr as *const u8, len) };
             let name = str::from_utf8(slice).unwrap();
@@ -127,20 +171,20 @@ pub mod hello {
 
             s.push_str(str::from_utf8(&v).unwrap());
 
-            log(&s);
+            info!("INFO: GREET");
+
+            debug!("{}", &s);
         }
 
         #[unsafe(no_mangle)]
         pub extern "C" fn create() -> *mut c_void {
+            log::set_logger(&LOGGER).unwrap();
+            log::set_max_level(Level::Trace.to_level_filter());
+            tracing::subscriber::set_global_default(MySubscriber::new())
+                .expect("setting tracing default failed");
             let app = Box::new(App::new());
 
-            let future = async {
-                let ticks: u32 = 5;
-                let sf = SleepFuture::new(ticks);
-                log("HERE");
-                sf.await;
-                log("HERE After");
-            };
+            let future = crate::fut::tick_sleeper();
 
             let _ = app.spawner().spawn_local(future);
 

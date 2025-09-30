@@ -9,12 +9,11 @@ use alloc::{
 use futures::task::{noop_waker, LocalSpawn, SpawnError};
 use futures::StreamExt;
 use futures::{stream::FuturesUnordered, task::LocalFutureObj};
-
-use crate::log::log;
+use tracing::{debug, instrument};
 
 type Incoming = RefCell<Vec<LocalFutureObj<'static, ()>>>;
 
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub struct App {
     incoming: Rc<Incoming>,
     pool: FuturesUnordered<LocalFutureObj<'static, ()>>,
@@ -36,8 +35,9 @@ impl App {
     }
 
     /// A non blocking function that will run any tasks that are ready
+    #[instrument(skip(self))]
     pub fn tick(&mut self) {
-        log("Ticking...");
+        debug!("Ticking...");
         self.run()
     }
 
